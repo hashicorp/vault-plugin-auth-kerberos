@@ -1,3 +1,11 @@
+## v0.18.2
+### December 4, 2026
+
+* VAULT-52848: chore: automated Go/dependency update via vault-plugin-release (#166)
+* VAULT-52848: test: pin osixia/openldap image to 1.5.0 (#167)
+* VAULT-51873: cli: support custom binary names in help (#165)
+* Update changelog for v0.18.1 release (#164)
+
 ## v0.18.1
 ### October 23, 2026
 
