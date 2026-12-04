@@ -97,7 +97,7 @@ func prepareLDAPTestContainer(t *testing.T) (cleanup func(), retURL string) {
 
 	runOpts := &dockertest.RunOptions{
 		Repository: "osixia/openldap",
-		Tag:        "latest",
+		Tag:        "1.5.0",
 		Env:        []string{"LDAP_TLS=false"},
 	}
 	resource, err := pool.RunWithOptions(runOpts)
