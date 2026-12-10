@@ -21,6 +21,7 @@ import (
 	"github.com/jcmturner/gokrb5/v8/keytab"
 	"github.com/jcmturner/gokrb5/v8/service"
 	"github.com/jcmturner/gokrb5/v8/spnego"
+	"github.com/jcmturner/gokrb5/v8/types"
 	"gopkg.in/jcmturner/goidentity.v3"
 )
 
@@ -63,6 +64,51 @@ func parseKeytab(b64EncodedKt string) (*keytab.Keytab, error) {
 		return nil, err
 	}
 	return parsedKt, nil
+}
+
+// validateTicketRealm verifies the KDC-sealed client realm in the service
+// ticket against identityDomain and (if set) upnDomain.
+//
+// gokrb5 derives identity.Domain() from the client-generated authenticator
+// without checking it against the ticket's CRealm, and does not expose the
+// decrypted ticket. Re-decrypting it here prevents cross-realm realm spoofing.
+func validateTicketRealm(encoded string, kt *keytab.Keytab, serviceAccount, identityDomain, upnDomain string) error {
+	token, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return fmt.Errorf("invalid negotiation token: %w", err)
+	}
+
+	var wrapper spnego.SPNEGOToken
+	if err := wrapper.Unmarshal(token); err == nil {
+		if wrapper.Init {
+			token = wrapper.NegTokenInit.MechTokenBytes
+		} else {
+			token = wrapper.NegTokenResp.ResponseToken
+		}
+	}
+
+	var krb spnego.KRB5Token
+	if err := krb.Unmarshal(token); err != nil {
+		return fmt.Errorf("invalid Kerberos token: %w", err)
+	}
+	if !krb.IsAPReq() {
+		return errors.New("Kerberos token is not an AP-REQ")
+	}
+
+	principal, _ := types.ParseSPNString(serviceAccount)
+	ticket := &krb.APReq.Ticket
+	if err := ticket.DecryptEncPart(kt, &principal); err != nil {
+		return fmt.Errorf("could not decrypt service ticket: %w", err)
+	}
+
+	realm := ticket.DecryptedEncPart.CRealm
+	if realm == "" || realm != identityDomain {
+		return errors.New("Kerberos ticket client realm is missing or does not match the authenticated identity")
+	}
+	if upnDomain != "" && realm != upnDomain {
+		return fmt.Errorf("identity domain of %q doesn't match LDAP upndomain of %q", realm, upnDomain)
+	}
+	return nil
 }
 
 func (b *backend) pathLoginGet(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
@@ -154,16 +200,9 @@ func (b *backend) pathLoginUpdate(ctx context.Context, req *logical.Request, d *
 			}
 		}
 
-		// Verify that the realm on the LDAP config (if set) is the same as the identity's
-		// realm. The UPNDomain denotes the realm on the LDAP config, and the identity
-		// domain likewise identifies the realm. This is a case sensitive check.
-		// This covers an edge case where, potentially, there has been drift between the LDAP
-		// config's realm and the Kerberos realm. In such a case, it prevents a user from
-		// passing Kerberos authentication, and then extracting group membership, and
-		// therefore policies, from a separate directory.
-		if ldapCfg.ConfigEntry.UPNDomain != "" && identity.Domain() != ldapCfg.ConfigEntry.UPNDomain {
-			w.WriteHeader(400)
-			_, _ = w.Write([]byte(fmt.Sprintf("identity domain of %q doesn't match LDAP upndomain of %q", identity.Domain(), ldapCfg.ConfigEntry.UPNDomain)))
+		if err := validateTicketRealm(s[1], kt, kerbCfg.ServiceAccount, identity.Domain(), ldapCfg.ConfigEntry.UPNDomain); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(err.Error()))
 			return
 		}
 		authenticated = true
