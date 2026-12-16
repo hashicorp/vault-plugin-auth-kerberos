@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -17,9 +18,11 @@ import (
 	"github.com/jcmturner/gokrb5/v8/credentials"
 	"github.com/jcmturner/gokrb5/v8/iana/etypeID"
 	"github.com/jcmturner/gokrb5/v8/messages"
+	"github.com/jcmturner/gokrb5/v8/service"
 	"github.com/jcmturner/gokrb5/v8/spnego"
 	"github.com/jcmturner/gokrb5/v8/types"
 	"github.com/ory/dockertest/v3"
+	"gopkg.in/jcmturner/goidentity.v3"
 )
 
 func setupTestBackend(t *testing.T) (logical.Backend, logical.Storage) {
@@ -88,6 +91,65 @@ func TestValidateTicketRealm(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLoginRejectsSpoofedRealm(t *testing.T) {
+	kt, err := parseKeytab(testValidKeytab)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl := &client.Client{Credentials: credentials.New("alice", "LOCAL.LAB")}
+	principal, _ := types.ParseSPNString("sysHTTP")
+	now := time.Now().UTC()
+	ticket, key, err := messages.NewTicket(cl.Credentials.CName(), "OTHER.LAB", principal, "TEST.GOKRB5",
+		types.NewKrbFlags(), kt, etypeID.AES256_CTS_HMAC_SHA1_96, 2, now, now, now.Add(time.Hour), now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newHeader := func() string {
+		init, err := spnego.NewNegTokenInitKRB5(cl, ticket, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		token, err := (&spnego.SPNEGOToken{Init: true, NegTokenInit: init}).Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return "Negotiate " + base64.StdEncoding.EncodeToString(token)
+	}
+
+	var domain string
+	inner := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		domain = r.Context().Value(goidentity.CTXKey).(goidentity.Identity).Domain()
+	})
+	httpReq := &http.Request{Header: http.Header{"Authorization": {newHeader()}}, RemoteAddr: "127.0.0.1:8080"}
+	spnego.SPNEGOKRB5Authenticate(inner, kt, service.KeytabPrincipal("sysHTTP")).ServeHTTP(&simpleResponseWriter{}, httpReq)
+	if domain != "LOCAL.LAB" {
+		t.Fatalf("gokrb5 identity domain = %q, want client-claimed %q", domain, "LOCAL.LAB")
+	}
+
+	b, storage := getTestBackend(t)
+	for path, data := range map[string]map[string]interface{}{
+		configPath:   {"keytab": testValidKeytab, "service_account": "sysHTTP"},
+		ldapConfPath: {"url": "ldap://127.0.0.1:1"},
+	} {
+		resp, err := b.HandleRequest(context.Background(), &logical.Request{
+			Operation: logical.UpdateOperation, Path: path, Storage: storage, Data: data,
+		})
+		if err != nil || (resp != nil && resp.IsError()) {
+			t.Fatalf("configuring %s: err: %v resp: %#v", path, err, resp)
+		}
+	}
+	resp, _ := b.HandleRequest(context.Background(), &logical.Request{
+		Operation: logical.UpdateOperation, Path: "login", Storage: storage,
+		Headers:    map[string][]string{"Authorization": {newHeader()}},
+		Connection: &logical.Connection{RemoteAddr: "127.0.0.1"},
+	})
+	body, _ := resp.Data[logical.HTTPRawBody].(string)
+	if !strings.Contains(body, "does not match the authenticated identity") {
+		t.Fatalf("expected realm-mismatch rejection, got %#v", resp)
 	}
 }
 

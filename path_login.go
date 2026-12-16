@@ -200,7 +200,8 @@ func (b *backend) pathLoginUpdate(ctx context.Context, req *logical.Request, d *
 			}
 		}
 
-		if err := validateTicketRealm(s[1], kt, kerbCfg.ServiceAccount, identity.Domain(), ldapCfg.ConfigEntry.UPNDomain); err != nil {
+		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Negotiate ")
+		if err := validateTicketRealm(token, kt, kerbCfg.ServiceAccount, identity.Domain(), ldapCfg.ConfigEntry.UPNDomain); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(err.Error()))
 			return
