@@ -142,11 +142,14 @@ func TestLoginRejectsSpoofedRealm(t *testing.T) {
 			t.Fatalf("configuring %s: err: %v resp: %#v", path, err, resp)
 		}
 	}
-	resp, _ := b.HandleRequest(context.Background(), &logical.Request{
+	resp, err := b.HandleRequest(context.Background(), &logical.Request{
 		Operation: logical.UpdateOperation, Path: "login", Storage: storage,
 		Headers:    map[string][]string{"Authorization": {newHeader()}},
 		Connection: &logical.Connection{RemoteAddr: "127.0.0.1"},
 	})
+	if resp == nil {
+		t.Fatalf("expected a response, got nil (err: %v)", err)
+	}
 	body, _ := resp.Data[logical.HTTPRawBody].(string)
 	if !strings.Contains(body, "does not match the authenticated identity") {
 		t.Fatalf("expected realm-mismatch rejection, got %#v", resp)
