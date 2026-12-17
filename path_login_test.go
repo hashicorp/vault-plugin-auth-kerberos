@@ -5,13 +5,24 @@ package kerberos
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-ldap/ldap/v3"
 	"github.com/hashicorp/vault/sdk/logical"
+	"github.com/jcmturner/gokrb5/v8/client"
+	"github.com/jcmturner/gokrb5/v8/credentials"
+	"github.com/jcmturner/gokrb5/v8/iana/etypeID"
+	"github.com/jcmturner/gokrb5/v8/messages"
+	"github.com/jcmturner/gokrb5/v8/service"
+	"github.com/jcmturner/gokrb5/v8/spnego"
+	"github.com/jcmturner/gokrb5/v8/types"
 	"github.com/ory/dockertest/v3"
+	"gopkg.in/jcmturner/goidentity.v3"
 )
 
 func setupTestBackend(t *testing.T) (logical.Backend, logical.Storage) {
@@ -35,6 +46,114 @@ func setupTestBackend(t *testing.T) (logical.Backend, logical.Storage) {
 	}
 
 	return b, storage
+}
+
+func TestValidateTicketRealm(t *testing.T) {
+	kt, err := parseKeytab(testValidKeytab)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const clientRealm = "CLIENT.EXAMPLE"
+	const serviceRealm = "TEST.GOKRB5"
+	cl := &client.Client{Credentials: credentials.New("alice", clientRealm)}
+	principal, _ := types.ParseSPNString("sysHTTP")
+	now := time.Now().UTC()
+	ticket, key, err := messages.NewTicket(cl.Credentials.CName(), clientRealm, principal, serviceRealm,
+		types.NewKrbFlags(), kt, etypeID.AES256_CTS_HMAC_SHA1_96, 2, now, now, now.Add(time.Hour), now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	init, err := spnego.NewNegTokenInitKRB5(cl, ticket, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped := spnego.SPNEGOToken{Init: true, NegTokenInit: init}
+	token, err := wrapped.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string][]byte{"SPNEGO": token, "raw": init.MechTokenBytes} {
+		t.Run(name, func(t *testing.T) {
+			encoded := base64.StdEncoding.EncodeToString(data)
+			for _, tc := range []struct {
+				identity, upn string
+				wantOK        bool
+			}{
+				{clientRealm, clientRealm, true},
+				{clientRealm, "", true},
+				{serviceRealm, serviceRealm, false},
+				{serviceRealm, "", false},
+				{clientRealm, strings.ToLower(clientRealm), false},
+			} {
+				err := validateTicketRealm(encoded, kt, "sysHTTP", tc.identity, tc.upn)
+				if (err == nil) != tc.wantOK {
+					t.Errorf("identity %q, upndomain %q: got %v, want success=%t", tc.identity, tc.upn, err, tc.wantOK)
+				}
+			}
+		})
+	}
+}
+
+func TestLoginRejectsSpoofedRealm(t *testing.T) {
+	kt, err := parseKeytab(testValidKeytab)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl := &client.Client{Credentials: credentials.New("alice", "LOCAL.LAB")}
+	principal, _ := types.ParseSPNString("sysHTTP")
+	now := time.Now().UTC()
+	ticket, key, err := messages.NewTicket(cl.Credentials.CName(), "OTHER.LAB", principal, "TEST.GOKRB5",
+		types.NewKrbFlags(), kt, etypeID.AES256_CTS_HMAC_SHA1_96, 2, now, now, now.Add(time.Hour), now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newHeader := func() string {
+		init, err := spnego.NewNegTokenInitKRB5(cl, ticket, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		token, err := (&spnego.SPNEGOToken{Init: true, NegTokenInit: init}).Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return "Negotiate " + base64.StdEncoding.EncodeToString(token)
+	}
+
+	var domain string
+	inner := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		domain = r.Context().Value(goidentity.CTXKey).(goidentity.Identity).Domain()
+	})
+	httpReq := &http.Request{Header: http.Header{"Authorization": {newHeader()}}, RemoteAddr: "127.0.0.1:8080"}
+	spnego.SPNEGOKRB5Authenticate(inner, kt, service.KeytabPrincipal("sysHTTP")).ServeHTTP(&simpleResponseWriter{}, httpReq)
+	if domain != "LOCAL.LAB" {
+		t.Fatalf("gokrb5 identity domain = %q, want client-claimed %q", domain, "LOCAL.LAB")
+	}
+
+	b, storage := getTestBackend(t)
+	for path, data := range map[string]map[string]interface{}{
+		configPath:   {"keytab": testValidKeytab, "service_account": "sysHTTP"},
+		ldapConfPath: {"url": "ldap://127.0.0.1:1"},
+	} {
+		resp, err := b.HandleRequest(context.Background(), &logical.Request{
+			Operation: logical.UpdateOperation, Path: path, Storage: storage, Data: data,
+		})
+		if err != nil || (resp != nil && resp.IsError()) {
+			t.Fatalf("configuring %s: err: %v resp: %#v", path, err, resp)
+		}
+	}
+	resp, err := b.HandleRequest(context.Background(), &logical.Request{
+		Operation: logical.UpdateOperation, Path: "login", Storage: storage,
+		Headers:    map[string][]string{"Authorization": {newHeader()}},
+		Connection: &logical.Connection{RemoteAddr: "127.0.0.1"},
+	})
+	if resp == nil {
+		t.Fatalf("expected a response, got nil (err: %v)", err)
+	}
+	body, _ := resp.Data[logical.HTTPRawBody].(string)
+	if !strings.Contains(body, "does not match the authenticated identity") {
+		t.Fatalf("expected realm-mismatch rejection, got %#v", resp)
+	}
 }
 
 func TestLogin(t *testing.T) {
